@@ -1,0 +1,2 @@
+# Windows 批处理必须 CRLF：仓库里统一存 LF，检出到 Windows 时转成 CRLF
+*.bat text eol=crlf
