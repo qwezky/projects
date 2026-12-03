@@ -36,6 +36,21 @@ final class DownloadCenter {
     private final List<Item> items = new CopyOnWriteArrayList<>();
     private final List<Runnable> listeners = new CopyOnWriteArrayList<>();
 
+    /**
+     * 终态：走过一次就不再变。CEF 下完之后的 onDownloadUpdated 还会零星回调，
+     * 以前那里会把"已完成"重新写成"下载中"，再被兜底扫描改回"已完成" —— 界面就来回跳。
+     */
+    static boolean isTerminal(String state) {
+        return "已完成".equals(state) || "已取消".equals(state)
+                || (state != null && state.startsWith("已失败"));
+    }
+
+    /** 一条记录是不是已经落地（完成 / 取消 / 失败）。 */
+    boolean isFinished(int id) {
+        Item it = find(id);
+        return it != null && isTerminal(it.state);
+    }
+
     private DownloadCenter() {
         startSweeper();
     }
@@ -46,6 +61,9 @@ final class DownloadCenter {
      * <p>这里不依赖任何回调，直接看磁盘：CEF 下载时会写 `<文件名>.crdownload`，完成后改名成正式文件。
      * 所以「正式文件存在 + 没有 .crdownload 兄弟文件」= 真的下完了。
      */
+    /** 兜底扫描的稳定判据：id -> {上次看到的字节数, 这个字节数第一次出现的时间}。 */
+    private final java.util.Map<Integer, long[]> sweepSeen = new java.util.concurrent.ConcurrentHashMap<>();
+
     private void startSweeper() {
         java.util.Timer t = new java.util.Timer("dl-sweeper", true);
         t.schedule(new java.util.TimerTask() {
@@ -54,15 +72,32 @@ final class DownloadCenter {
                 try {
                     for (Item it : items) {
                         if (!"下载中".equals(it.state) || it.path == null) {
+                            sweepSeen.remove(it.id);
                             continue;
                         }
                         java.io.File f = it.path;
                         java.io.File part = new java.io.File(f.getAbsolutePath() + ".crdownload");
-                        if (f.isFile() && f.length() > 0 && !part.exists()) {
-                            it.percent = 100;
-                            it.state = "已完成";
+                        if (!f.isFile() || f.length() <= 0 || part.exists()) {
+                            sweepSeen.remove(it.id);
+                            continue;
+                        }
+                        // 文件在、且没有 .crdownload —— 但还不能马上下结论：CEF 可能正直接往正式文件里写。
+                        // 要求「字节数不再变」满两个扫描周期，且（进度已经报满 或 已经稳定很久）才算真的下完。
+                        long len = f.length();
+                        long now = System.currentTimeMillis();
+                        long[] prev = sweepSeen.get(it.id);
+                        if (prev == null || prev[0] != len) {
+                            sweepSeen.put(it.id, new long[]{len, now});
+                            continue;
+                        }
+                        long stableMs = now - prev[1];
+                        boolean reportedFull = it.percent >= 99;
+                        if (stableMs < 1200 || (!reportedFull && stableMs < 9000)) {
+                            continue;
+                        }
+                        sweepSeen.remove(it.id);
+                        if (done(it.id)) {      // 幂等：CEF 已经置过完成就不会重复
                             clearMarkOfWeb(f);
-                            fire();
                         }
                     }
                 } catch (RuntimeException ignore) {
@@ -84,9 +119,14 @@ final class DownloadCenter {
 
     void progress(int id, int percent) {
         Item it = find(id);
-        if (it != null) {
-            it.percent = percent;
-            it.state = "下载中";
+        if (it == null || isTerminal(it.state)) {
+            return;   // 已经完成/取消/失败的记录，晚到的进度回调一律忽略
+        }
+        int next = Math.max(0, Math.min(100, percent));
+        boolean dirty = next != it.percent || !"下载中".equals(it.state);
+        it.percent = next;
+        it.state = "下载中";
+        if (dirty) {
             fire();
         }
     }
@@ -123,30 +163,38 @@ final class DownloadCenter {
         }
     }
 
-    void done(int id) {
+    /**
+     * 标记完成（幂等）。
+     * @return true = 这次真的完成了；false = 记录不存在或早已在终态（调用方据此避免重复写日志）
+     */
+    boolean done(int id) {
         Item it = find(id);
-        if (it != null) {
-            it.percent = 100;
-            it.state = "已完成";
-            fire();
+        if (it == null || "已完成".equals(it.state)) {
+            return false;
         }
+        it.percent = 100;
+        it.state = "已完成";
+        fire();
+        return true;
     }
 
     void fail(int id, String why) {
         Item it = find(id);
-        if (it != null) {
-            it.state = why == null || why.isEmpty() ? "已失败" : "已失败：" + why;
-            fire();
+        if (it == null || isTerminal(it.state)) {
+            return;
         }
+        it.state = why == null || why.isEmpty() ? "已失败" : "已失败：" + why;
+        fire();
     }
 
     /** 取消 / 中断。 */
     void cancel(int id) {
         Item it = find(id);
-        if (it != null) {
-            it.state = "已取消";
-            fire();
+        if (it == null || isTerminal(it.state)) {
+            return;
         }
+        it.state = "已取消";
+        fire();
     }
 
     List<Item> items() {

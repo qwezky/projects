@@ -24,8 +24,8 @@
 ## 构建
 
 ```bash
-bash build-jar.sh 3.2.4        # 需要 JDK 17+ 与 jsch jar（自动在 ~/.gradle 里找）
-bash package.sh 3.2.4          # 产出 DshClient-<ver>-clean.zip
+bash build-jar.sh 3.4.3        # 需要 JDK 17+ 与 jsch jar（自动在 ~/.gradle 里找）
+bash package.sh 3.4.3          # 产出 DshClient-<ver>-clean.zip
 ```
 
 Windows 端：解压后双击 `run-cef.bat`（用 javaw 后台启动，不留 cmd 窗口）。
@@ -45,7 +45,21 @@ src/dev/example/dshclient/
   ui/                   v2/v3 视觉（主题、页签条、按钮、弹层、设置面板）
 ```
 
-## 3.2.x 修的三件事
+## 3.4.3：内嵌内核 CEF 132 → 152
+
+- `cef/` 里 7 个 jar 换成 **CEF 152.0.6**（`jcef-api` 与 `jcefmaven` 必须同版本成对）。
+- **传递依赖也要对齐**：`commons-compress 1.28.0` 要求 `commons-io 2.20.0` / `commons-lang3 3.18.0` /
+  `commons-codec 1.19.0`；只换 CEF 两个 jar、留着 io 2.16.1 会在解包阶段抛
+  `IllegalAccessError: AbstractStreamBuilder.getInputStream()`。
+- **安装目录按内核版本分家**（`cef-<版本>`）：jcefmaven 换版本时会先删旧目录再 `mkdirs`，
+  旧 dll 被占用就删不掉 → `Could not create installation directory`。
+- **运行时下载镜像**改成 阿里云 → Maven Central → GitHub，并给 URL 连接加 20s/60s 超时
+  （jcefmaven 默认先 GitHub 且无超时，国内会永久停在 1%）。也可把
+  `jcef-natives-windows-amd64-<tag>.tar.gz` 放进 `cef\` 完全跳过下载。
+- 顺带修了两个交互 bug：下载列表在「已完成 / 下载中」之间反复跳（晚到的 CEF 回调把终态写回下载中）、
+  右键「重新加载」没反应（原先只在后台线程里拼新 token 地址，异常即静默）。
+
+## 3.2.x 修的三件事（历史）
 
 - **3.2.3 终端复制截断**：选区原先按"屏幕坐标"取行（`lineAt(line - lineIndexOfTop())`），
   一旦滚动过历史就整体偏移、越界行被静默跳过 → 复制出来错位且变短。现在统一用**绝对缓冲区行号**
@@ -57,7 +71,7 @@ src/dev/example/dshclient/
 
 ## 已知边界
 
-- `cef/` 里的 7 个 jar 是运行时依赖，不打进 fat jar；缺了会自动降级为"外开浏览器窗口"。
+- `cef/` 里的 7 个 jar（CEF 152.0.6）是运行时依赖，不打进 fat jar；缺了会自动降级为"外开浏览器窗口"。
 - `jcef-api` 与 `jcefmaven` 必须**同版本**（当前 132.3.1），否则拉到的原生库和 Java 类对不上。
 - 内嵌浏览器是 windowed 渲染（原生子窗口），页签切换时需要显式隐藏组件并交出焦点，
   否则键盘会被隐藏页面抢走——`JcefView.setActive()` 负责这件事。

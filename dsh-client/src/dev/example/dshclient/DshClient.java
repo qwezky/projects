@@ -41,12 +41,12 @@ public final class DshClient {
      * 校园网的 /64 前缀会随认证/重连换（实测 `…:9e65` → `…:fdf4`），所以写死的地址
      * 迟早会过期 —— 这个常量只保证"隧道也问不到时还能试一把"。
      */
-    static final String DEFAULT_HOST = "127.0.0.1";
+    static final String DEFAULT_HOST = "2001:db8::1";
     /** 同上：dsh web 启动时打印的那串进程级 token，重启 dsh web 就会变，这里只是兜底。 */
-    static final String DEFAULT_TOKEN = "";
+    static final String DEFAULT_TOKEN = "PUT-YOUR-TOKEN-HERE";
     /** 网页隧道（web 模式）的地址 */
     /** 版本号 —— **由 build-jar.sh 按参数自动写入**（别手改，改了就两边不一致）。 */
-    static final String VERSION = "3.2.4";
+    static final String VERSION = "3.4.3";
 
     static final String DEFAULT_WEB_URL = "https://dsh.example.com/";
     /**

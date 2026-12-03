@@ -184,6 +184,8 @@ final class ClientFrame extends JFrame {
     private boolean themeProbeRunning;
     /** 已经推给内嵌 DSH 页面的亮暗；过渡动画每帧都会走 applyTheme，值没变就不重复推。 */
     private Boolean pushedPageDark;
+    /** 上一次写进日志的系统探测结果（相同就不再刷日志）。 */
+    private String lastThemeProbeLog;
     /** 主题模式表：下标与设置里的下拉一一对应，也是顶部按钮的循环顺序。 */
     private static final String[] THEME_MODES = {"system", "light", "dark"};
     /** 顶部那颗状态徽标（连接中·已连接·已断开·错误）。 */
@@ -338,6 +340,9 @@ final class ClientFrame extends JFrame {
         setLocationRelativeTo(null);
         applyTheme();
         startThemeWatch();
+        Thread startupProbe = new Thread(() -> logThemeProbe(probeSystemTheme()), "dsh-theme-probe-log");
+        startupProbe.setDaemon(true);
+        startupProbe.start();
         terminal.printLocal("DSH 客户端 " + DshClient.VERSION + " · 内置 SSH 终端\n"
                 + "点上方「连接终端」开一条 shell —— 用的是同一个账号、同一把 key，和端口转发互不影响。\n"
                 + "（Ctrl+Shift+C 复制，Ctrl+Shift+V 粘贴，Ctrl+滚轮 或 A+/A- 改字号）\n\n");
@@ -353,7 +358,7 @@ final class ClientFrame extends JFrame {
             if (!cfg.resolveNote.isEmpty()) logLine(cfg.resolveNote);
             // 3.2.2：把"这台机器看到哪些 IPv6"直接写进日志。
             // 以前只有一句"本机没有任何全局 IPv6 地址"，既不说是哪块网卡、也不说枚举是否成功，
-            // 结果明明是 Windows 有公网 IPv6 却判成没有，谁也没法查。
+            // 结果明明是 Windows 有 240c:... 却判成没有，谁也没法查。
             String[] v6 = RouteProbe.findGlobalIpv6();
             logLine("本机 IPv6：" + (v6 == null ? "无全局地址" : v6[0] + " → " + v6[1])
                     + "　［全部：" + RouteProbe.ipv6Inventory() + "］");
@@ -828,32 +833,65 @@ final class ClientFrame extends JFrame {
      * 其它系统：允许 -Ddsh.theme.systemDark=true/false 覆盖，便于在 Linux 上回归；
      * 都没就按亮色处理（宁可亮，也不要"读不到就锁死深色"——那正是 3.2.4 之前的症状）。
      */
+    /**
+     * 系统当前是不是深色（"跟随系统"的唯一依据）。
+     *
+     * Windows 有**两个**开关：
+     * - `AppsUseLightTheme`：应用模式（应用窗口的深浅）
+     * - `SystemUsesLightTheme`：Windows 模式（任务栏 / 开始菜单 / 资源管理器）
+     *
+     * Windows 11 默认两者同步，但在「自定义」下可以分开（应用深色 + Windows 浅色很常见）。
+     * 3.2.4 只看应用那一档，于是这类机器上"跟随系统"永远是深色；而浏览器（Chromium 读的是
+     * Windows 模式那一档）给出的是浅色 —— 这就是"窗口深色、网页却说系统是浅色"的根因。
+     * 现在以 **Windows 模式**为准：它和浏览器一致，也和用户对"系统是浅是深"的直觉一致。
+     */
     private boolean systemDark() {
-        String os = System.getProperty("os.name", "").toLowerCase();
-        if (os.contains("win")) {
-            Boolean fromRegistry = windowsAppsUseDarkTheme();
-            if (fromRegistry != null) {
-                return fromRegistry;
-            }
-        }
-        String override = System.getProperty("dsh.theme.systemDark");
-        if (override != null && !override.isBlank()) {
-            return Boolean.parseBoolean(override.trim());
-        }
-        return false;
+        return probeSystemTheme().dark;
     }
 
-    /** 读 Windows 的"应用深色模式"开关；读不到返回 null（调用方决定兜底）。 */
-    private static Boolean windowsAppsUseDarkTheme() {
+    /** 一次系统亮暗探测的结果（两个开关都留着，便于日志里讲清到底读了什么）。 */
+    private static final class SystemThemeProbe {
+        /** 应用模式：true = 浅色，null = 没读到。 */
+        final Boolean appsLight;
+        /** Windows 模式：true = 浅色，null = 没读到。 */
+        final Boolean systemLight;
+        /** 最终采用：优先 Windows 模式，读不到退回应用模式，都读不到按浅色。 */
+        final boolean dark;
+
+        SystemThemeProbe(Boolean appsLight, Boolean systemLight) {
+            this.appsLight = appsLight;
+            this.systemLight = systemLight;
+            Boolean light = systemLight != null ? systemLight : appsLight;
+            this.dark = light != null && !light;
+        }
+    }
+
+    /** 探一次系统亮暗（可能起一次 reg.exe，不要在 EDT 上调）。 */
+    private SystemThemeProbe probeSystemTheme() {
+        String os = System.getProperty("os.name", "").toLowerCase();
+        if (os.contains("win")) {
+            return readWindowsPersonalize();
+        }
+        // 非 Windows（本机调试）：-Ddsh.theme.systemDark=true|false 直接指定
+        String override = System.getProperty("dsh.theme.systemDark");
+        Boolean light = null;
+        if (override != null && !override.isBlank()) {
+            light = Boolean.parseBoolean(override.trim()) ? Boolean.FALSE : Boolean.TRUE;
+        }
+        return new SystemThemeProbe(light, null);
+    }
+
+    /** 读 HKCU\…\Themes\Personalize 下的两个浅色开关；一次 reg 查询把两个值都拿回来。 */
+    private static SystemThemeProbe readWindowsPersonalize() {
         Process process = null;
         try {
             process = new ProcessBuilder("reg", "query",
-                    "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
-                    "/v", "AppsUseLightTheme").redirectErrorStream(true).start();
-            // reg.exe 正常几十毫秒返回；卡住就杀掉，绝不让 EDT 挂在这上面
+                    "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize")
+                    .redirectErrorStream(true).start();
+            // reg.exe 正常几十毫秒返回；卡住就杀掉，绝不让调用方挂在这上面
             if (!process.waitFor(3, java.util.concurrent.TimeUnit.SECONDS)) {
                 process.destroyForcibly();
-                return null;
+                return new SystemThemeProbe(null, null);
             }
             StringBuilder output = new StringBuilder();
             try (java.io.BufferedReader reader = new java.io.BufferedReader(
@@ -863,19 +901,41 @@ final class ClientFrame extends JFrame {
                     output.append(line).append('\n');
                 }
             }
-            java.util.regex.Matcher matcher = java.util.regex.Pattern
-                    .compile("AppsUseLightTheme\\s+REG_DWORD\\s+0x([0-9a-fA-F]+)")
-                    .matcher(output);
-            if (!matcher.find()) {
-                return null;
-            }
-            return Integer.parseInt(matcher.group(1), 16) == 0;
+            String text = output.toString();
+            return new SystemThemeProbe(lightSwitch(text, "AppsUseLightTheme"),
+                    lightSwitch(text, "SystemUsesLightTheme"));
         } catch (Exception unavailable) {
             if (process != null) {
                 process.destroyForcibly();
             }
+            return new SystemThemeProbe(null, null);
+        }
+    }
+
+    /** 从 reg 输出里取一个 0x? 开关：返回"是否浅色"，没有这个值时返回 null。 */
+    private static Boolean lightSwitch(String text, String name) {
+        java.util.regex.Matcher matcher = java.util.regex.Pattern
+                .compile(name + "\\s+REG_DWORD\\s+0x([0-9a-fA-F]+)")
+                .matcher(text);
+        if (!matcher.find()) {
             return null;
         }
+        return Integer.parseInt(matcher.group(1), 16) != 0;
+    }
+
+    /** 把一次探测结果写进日志（值没变就不重复写）——"为什么是深色"以后看这一行就够。 */
+    private void logThemeProbe(SystemThemeProbe probe) {
+        String line = "[主题] 系统亮暗：应用模式=" + describeSwitch(probe.appsLight)
+                + " · Windows 模式=" + describeSwitch(probe.systemLight)
+                + " → 跟随系统采用「" + (probe.dark ? "深色" : "浅色") + "」";
+        if (!line.equals(lastThemeProbeLog)) {
+            lastThemeProbeLog = line;
+            logLine(line);
+        }
+    }
+
+    private static String describeSwitch(Boolean light) {
+        return light == null ? "读不到" : (light ? "浅色" : "深色");
     }
 
     /**
@@ -894,13 +954,14 @@ final class ClientFrame extends JFrame {
             }
             themeProbeRunning = true;
             Thread probe = new Thread(() -> {
-                boolean systemIsDark = false;
+                SystemThemeProbe result;
                 try {
-                    systemIsDark = systemDark();
-                } catch (RuntimeException ignored) {
-                    // 探测失败就当没变化，下一轮再试
+                    result = probeSystemTheme();
+                } catch (RuntimeException failure) {
+                    result = new SystemThemeProbe(null, null);
                 }
-                boolean dark = systemIsDark;
+                logThemeProbe(result);
+                boolean dark = result.dark;
                 SwingUtilities.invokeLater(() -> {
                     themeProbeRunning = false;
                     if ("system".equals(tm.mode())) {
@@ -1748,7 +1809,7 @@ final class ClientFrame extends JFrame {
             if (ticks[0] >= 8) {
                 ((javax.swing.Timer) e.getSource()).stop();
                 logLine("本机始终没有全局 IPv6（已复查 2 分钟）。要去直连得先让 Windows 拿到 IPv6："
-                        + "看 设置 → 网络 → WLAN → IPv6 是否有公网 IPv6 地址。");
+                        + "看 设置 → 网络 → WLAN → IPv6 是否有 240c: 开头的地址。");
             }
         });
         ipv6Watch.start();
@@ -2177,25 +2238,69 @@ final class ClientFrame extends JFrame {
     /** 网页页签的右键菜单（自绘 ContextMenu）。 */
     private void showBrowserMenu(boolean wb, java.awt.Component anchor, int x, int y) {
         ContextMenu menu = new ContextMenu(tm);
-        menu.addItem("重新加载", () -> {
-            if (wb) {
-                if (embedWb != null) {
-                    embedWb.open(embedWbUrl);
-                }
-            } else if (embedDsh != null) {
-                // DSH 这边顺手换一次 token：很多"重新加载还是那句 401"就是 token 过期。
-                // 探测 + 取 token 会走网络/SSH，放后台，别冻结界面。
-                new Thread(() -> {
-                    final String u = dshUrlWithFreshToken();
-                    embedDshUrl = u;
-                    final JcefView v = embedDsh;
-                    runOnEdt(() -> v.open(u));
-                }, "dsh-reload-token").start();
-            }
-            logLine("已重新加载" + (wb ? " WorkBuddy " : " DSH ") + "页签");
-        });
+        menu.addItem("重新加载", () -> reloadWebTab(wb));
         menu.addItem("关闭页签", () -> closeWebTab(wb));
         menu.showAt(anchor, x, y);
+    }
+
+    /**
+     * 刷新网页页签。
+     *
+     * <p>以前走的是"拼一个新 token 的地址再 open"，探测 + 取 token 都要走网络/SSH，
+     * 那条线程一抛异常就悄悄死掉，界面既没刷新也没有任何提示 —— 表现就是"重新加载不生效"。
+     * 现在改成：**先立刻 reload（同步、必定生效）**，再在后台补一次 token 刷新；
+     * 只有真的换了地址才重新导航，刷不出新 token 也不影响这次刷新。
+     *
+     * @param wb true = WorkBuddy 页签，false = DSH 页签
+     */
+    private void reloadWebTab(boolean wb) {
+        if (wb) {
+            JcefView v = embedWb;
+            if (v == null) {
+                logLine("WorkBuddy 页签还没建好，先打开一次 WorkBuddy 桌面");
+                return;
+            }
+            try {
+                v.reload();
+                logLine("已重新加载 WorkBuddy 页签");
+            } catch (RuntimeException e) {
+                logLine("⚠️ 重新加载 WorkBuddy 失败：" + e.getMessage());
+            }
+            return;
+        }
+
+        final JcefView v = embedDsh;
+        if (v == null) {
+            logLine("DSH 页签还没建好，先打开一次 DSH 界面");
+            return;
+        }
+        try {
+            v.reload();      // 立刻刷，不等 token 探测
+            logLine("已重新加载 DSH 页签");
+        } catch (RuntimeException e) {
+            logLine("⚠️ 重新加载 DSH 失败：" + e.getMessage());
+            return;
+        }
+        // 顺带补一次 token：只在拿到"和现在不同的地址"时才二次导航（很多 401 是 token 过期）。
+        new Thread(() -> {
+            try {
+                String u = dshUrlWithFreshToken();
+                if (u == null || u.isEmpty() || u.equals(embedDshUrl)) {
+                    return;
+                }
+                embedDshUrl = u;
+                runOnEdt(() -> {
+                    try {
+                        v.open(u);
+                        logLine("已用新 token 重新打开 DSH 页签");
+                    } catch (RuntimeException e) {
+                        logLine("⚠️ 用新 token 打开失败：" + e.getMessage());
+                    }
+                });
+            } catch (RuntimeException e) {
+                logLine("token 刷新跳过（页面已刷新）：" + e.getMessage());
+            }
+        }, "dsh-reload-token").start();
     }
 
     private void showDownloadMenu(java.awt.Component anchor) {

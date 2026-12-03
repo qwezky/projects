@@ -171,6 +171,8 @@ final class JcefView extends JPanel {
                     callback.Continue(target.getAbsolutePath(), false);   // false = 不弹保存框
                     downloads.put(item.getId(), target);
                     retries.put(item.getId(), 0);
+                    settled.remove(item.getId());
+                    settling.remove(item.getId());
                     DownloadCenter.get().start(item.getId(), target.getName(), target);
                     log.accept("开始下载：" + target.getAbsolutePath());
                     return true;
@@ -182,6 +184,13 @@ final class JcefView extends JPanel {
                     int id = item.getId();
                     File target = downloads.get(id);
 
+                    // 已落地（完成/取消/失败）的下载不再接受任何回调：否则 CEF 晚期那几条
+                    // inProgress=true、percent=100 的更新会把"已完成"写回"下载中"，界面反复跳。
+                    if (settled.contains(id) || DownloadCenter.get().isFinished(id)) {
+                        settled.add(id);
+                        return;
+                    }
+
                     if (item.isComplete()) {
                         finish(id, target);
                         downloads.remove(id);
@@ -189,6 +198,8 @@ final class JcefView extends JPanel {
                         return;
                     }
                     if (item.isCanceled()) {
+                        settled.add(id);
+                        settling.remove(id);
                         DownloadCenter.get().cancel(id);
                         log.accept("⚠️ 下载被取消：" + (target != null ? target.getName() : ""));
                         downloads.remove(id);
@@ -232,6 +243,8 @@ final class JcefView extends JPanel {
                         return;
                     }
 
+                    settled.add(id);
+                    settling.remove(id);
                     DownloadCenter.get().fail(id, "传输中断（已重试 3 次）");
                     log.accept("❌ 下载失败（中断 3 次）：" + (target != null ? target.getAbsolutePath() : ""));
                     downloads.remove(id);
@@ -269,7 +282,11 @@ final class JcefView extends JPanel {
                 initError = "缺少依赖类 " + String.valueOf(t.getMessage()).replace('/', '.')
                         + "（检查 cef\\ 目录是否齐全，见 README「内嵌浏览器」）";
             } else {
-                initError = String.valueOf(t.getMessage());
+                String msg = String.valueOf(t.getMessage());
+                if (msg.startsWith("上次初始化失败：")) {
+                    msg = msg.substring("上次初始化失败：".length());
+                }
+                initError = msg;
             }
             log.accept("⚠️ 内嵌浏览器起不来：" + initError + "　→ 改用浏览器窗口打开");
             SwingUtilities.invokeLater(() -> status.setText(
@@ -419,10 +436,21 @@ final class JcefView extends JPanel {
         }
     }
 
-    /** 重新加载当前页。 */
+    /**
+     * 重新加载当前页。
+     *
+     * <p>浏览器还没建好（CEF 首次初始化要下载运行时）时退回"再打开一次地址"，
+     * 以前这里对 null 直接什么都不做，表现就是右键 → 重新加载毫无反应。
+     */
     void reload() {
-        if (browser != null) {
-            browser.reload();
+        CefBrowser b = browser;
+        if (b != null) {
+            b.reload();
+            return;
+        }
+        String u = pendingUrl != null ? pendingUrl : homeUrl;
+        if (u != null) {
+            open(u);
         }
     }
 
@@ -430,11 +458,14 @@ final class JcefView extends JPanel {
         return browser;
     }
 
-    /** 标记完成（只在真正拿到文件后才置"已完成"，避免点"打开"扑空）。 */
+
+    /** 标记完成（只在真正拿到文件后才置"已完成"，避免点"打开"扑空）。幂等：重复调用只写一次日志。 */
     private void finish(int id, File target) {
-        DownloadCenter.get().done(id);
-        DownloadCenter.clearMarkOfWeb(target);
-        log.accept("✅ 下载完成：" + (target != null ? target.getAbsolutePath() : "（路径未知）"));
+        boolean changed = DownloadCenter.get().done(id);
+        if (changed) {
+            DownloadCenter.clearMarkOfWeb(target);
+            log.accept("✅ 下载完成：" + (target != null ? target.getAbsolutePath() : "（路径未知）"));
+        }
     }
 
     /**
@@ -442,39 +473,77 @@ final class JcefView extends JPanel {
      * 最多等 10 秒；等到了就完成，等不到也完成（文件其实已经在盘上）。
      */
     private void finishLater(int id, File target, long expectedBytes) {
+        if (!settling.add(id)) {
+            return;   // 同一笔下载只允许挂一个结算任务
+        }
         final long deadline = System.currentTimeMillis() + 20_000;
         new java.util.Timer("dl-settle", true).schedule(new java.util.TimerTask() {
             @Override
             public void run() {
-                boolean exists = target != null && target.isFile();
-                long len = exists ? target.length() : -1;
-                // 关键：不能只看"文件在不在"——CEF 会先写 .crdownload 再改名，
-                // 而改名后大小可能还没刷到磁盘。等大小对上（或显式未知）再置完成。
-                boolean sizeOk = expectedBytes <= 0 || len >= expectedBytes;
-                if (exists && sizeOk) {
-                    finish(id, target);
-                    downloads.remove(id);
-                    return;
-                }
-                if (System.currentTimeMillis() > deadline) {
-                    if (exists) {
-                        finish(id, target);   // 已经落盘就够了，别再挂着"下载中"
-                    } else {
-                        DownloadCenter.get().fail(id, "文件未落盘");
-                        log.accept("❌ 下载结束但文件不存在：" + (target == null ? "?" : target.getAbsolutePath()));
+                try {
+                    if (settled.contains(id) || DownloadCenter.get().isFinished(id)) {
+                        settleDone(id);
+                        return;
                     }
-                    downloads.remove(id);
-                    return;
+                    // 拿不到目标路径（例如 isComplete 分支已经清过 downloads）时，
+                    // 没理由判"文件未落盘"——CEF 说字节收满了就算完成。
+                    if (target == null) {
+                        finish(id, null);
+                        downloads.remove(id);
+                        settleDone(id);
+                        return;
+                    }
+                    boolean exists = target.isFile();
+                    long len = exists ? target.length() : -1;
+                    // 关键：不能只看"文件在不在"——CEF 会先写 .crdownload 再改名，
+                    // 而改名后大小可能还没刷到磁盘。等大小对上（或显式未知）再置完成。
+                    boolean sizeOk = expectedBytes <= 0 || len >= expectedBytes;
+                    if (exists && sizeOk) {
+                        finish(id, target);
+                        downloads.remove(id);
+                        settleDone(id);
+                        return;
+                    }
+                    if (System.currentTimeMillis() > deadline) {
+                        if (exists) {
+                            finish(id, target);   // 已经落盘就够了，别再挂着"下载中"
+                        } else {
+                            settled.add(id);
+                            DownloadCenter.get().fail(id, "文件未落盘");
+                            log.accept("❌ 下载结束但文件不存在：" + target.getAbsolutePath());
+                        }
+                        downloads.remove(id);
+                        settleDone(id);
+                        return;
+                    }
+                    cancel();
+                    new java.util.Timer("dl-settle", true).schedule(this, 300);
+                } catch (RuntimeException ignore) {
+                    settleDone(id);
                 }
-                cancel();
-                new java.util.Timer("dl-settle", true).schedule(this, 300);
             }
         }, 300);
+    }
+
+    /** 结算任务收尾：从"结算中"里摘掉；已经落地的话顺手清掉 id→文件 的映射。 */
+    private void settleDone(int id) {
+        settling.remove(id);
+        if (settled.contains(id)) {
+            downloads.remove(id);
+        }
     }
 
     /** 正在进行的下载：id -> 目标文件（下载完成时用来报路径）。 */
     private static final java.util.Map<Integer, File> downloads =
             new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** 已落到终态的下载 id（完成/取消/失败），CEF 晚到的回调据此忽略。 */
+    private static final java.util.Set<Integer> settled =
+            java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+    /** 正在等文件落盘的 id：同一笔只挂一个结算任务，避免几十个定时器互相打架。 */
+    private static final java.util.Set<Integer> settling =
+            java.util.concurrent.ConcurrentHashMap.newKeySet();
 
     /** Windows「下载」已知文件夹的 GUID：资源管理器里可以把它挪到别的盘，此时 %USERPROFILE%\Downloads 并不存在。 */
     private static final String DOWNLOADS_GUID = "{374DE290-123F-4565-9164-39C4925E467B}";
@@ -587,6 +656,23 @@ final class JcefView extends JPanel {
         return new File(dir, System.currentTimeMillis() + "_" + name);
     }
 
+    /**
+     * 是否退回软件合成（{@code --disable-gpu-compositing}）。
+     *
+     * <p>默认不退回：GPU 合成下磨砂浮层才画得出来。只有明确遇到老显卡 / 远程桌面黑屏时，
+     * 才由用户设 {@code DSH_SOFT_COMPOSITING=1} 启动，改配置不用重新打包。
+     *
+     * @return true 表示要加回软件合成参数
+     */
+    private static boolean softCompositingRequested() {
+        String v = System.getenv("DSH_SOFT_COMPOSITING");
+        if (v == null) {
+            return false;
+        }
+        String t = v.trim();
+        return !t.isEmpty() && !"0".equals(t) && !"false".equalsIgnoreCase(t) && !"no".equalsIgnoreCase(t);
+    }
+
     /** 进程内共享一个 CefApp；失败一次就记住原因，不反复下载。 */
     private static synchronized CefApp sharedApp() throws Exception {
         if (cefApp != null) {
@@ -595,13 +681,37 @@ final class JcefView extends JPanel {
         if (!initError.isEmpty()) {
             throw new IllegalStateException("上次初始化失败：" + initError);
         }
-        CefAppBuilder builder = new CefAppBuilder();
         File dir = installDir();
-        builder.setInstallDir(dir);
+        try {
+            cefApp = configureBuilder(new CefAppBuilder(), dir).build();
+        } catch (Exception first) {
+            // 典型故障：换内核时 jcefmaven 要把安装目录整个删掉重来，旧 bundle 里的 dll 还被
+            // 占着（旧进程没退干净 / 杀软扫描）→ 删不掉 → mkdirs 失败 → "Could not create
+            // installation directory"。这里不跟它较劲，直接换到系统临时目录再装一次。
+            File alt = new File(new File(System.getProperty("java.io.tmpdir", ".")),
+                    "dsh-cef-" + cefTag());
+            System.out.println("[jcef] 安装目录不可用（" + first.getMessage() + "），改用 " + alt);
+            if (!alt.isDirectory() && !alt.mkdirs()) {
+                throw first;
+            }
+            cefApp = configureBuilder(new CefAppBuilder(), alt).build();
+        }
+        return cefApp;
+    }
+
+    /** 统一的 CefAppBuilder 配置：安装目录、窗口模式、合成开关、代理、进度回调。 */
+    private static CefAppBuilder configureBuilder(CefAppBuilder builder, File installDir) {
+        builder.setInstallDir(installDir);
         // 窗口模式：不用离屏渲染，Swing 里直接放 AWT 组件
         builder.getCefSettings().windowless_rendering_enabled = false;
-        // 软件渲染兜底：部分老显卡/远程桌面下 GPU 合成会黑屏
-        builder.addJcefArgs("--disable-gpu-compositing");
+        // GPU 合成默认开启。3.2.5 及以前这里写死 --disable-gpu-compositing（老显卡/远程桌面黑屏兜底），
+        // 代价是软件合成下「固定定位 + backdrop-filter 磨砂」的浮层会整块不绘制：
+        // 症状就是 DSH 输入框下方那排统计按钮点开后一片空白（会话没加载时背景小、反而正常）。
+        // 确实需要软件合成时设环境变量 DSH_SOFT_COMPOSITING=1，不用重打包。
+        if (softCompositingRequested()) {
+            builder.addJcefArgs("--disable-gpu-compositing");
+            System.out.println("[jcef] --disable-gpu-compositing（DSH_SOFT_COMPOSITING=1）");
+        }
 
         // 让内嵌 Chromium 跟系统代理：Edge 能开 github、内嵌里却白屏，基本都是这里没接上。
         // 必须把 127.0.0.1 / localhost 排除在代理外，否则 DSH 的本地转发会被绕进代理。
@@ -610,6 +720,17 @@ final class JcefView extends JPanel {
             builder.addJcefArgs(a);
             System.out.println("[jcef] " + a);
         }
+        // CEF 运行时的下载镜像：jcefmaven 默认先试 GitHub releases，国内经常被限到几 KB/s，
+        // 而它整条链路没有超时 —— 表现就是"卡在 1% 永远不动"。改成阿里云 / Maven Central 优先，
+        // GitHub 只作最后兜底；再给 URL 连接加默认超时，卡住的镜像会被跳过而不是挂死。
+        System.setProperty("sun.net.client.defaultConnectTimeout", "20000");
+        System.setProperty("sun.net.client.defaultReadTimeout", "60000");
+        java.util.List<String> mirrors = new java.util.ArrayList<>();
+        mirrors.add("https://maven.aliyun.com/repository/central/me/friwi/jcef-natives-{platform}/{tag}/jcef-natives-{platform}-{tag}.jar");
+        mirrors.add("https://repo.maven.apache.org/maven2/me/friwi/jcef-natives-{platform}/{tag}/jcef-natives-{platform}-{tag}.jar");
+        mirrors.add("https://github.com/jcefmaven/jcefmaven/releases/download/{mvn_version}/jcef-natives-{platform}-{tag}.jar");
+        builder.setMirrors(mirrors);
+
         builder.setProgressHandler(new IProgressHandler() {
             @Override
             public void handleProgress(EnumProgress state, float percent) {
@@ -628,8 +749,7 @@ final class JcefView extends JPanel {
                 progressSink.accept("内嵌浏览器：" + human);
             }
         });
-        cefApp = builder.build();
-        return cefApp;
+        return builder;
     }
 
     /** 从 Windows「Internet 选项」读代理，转成 CEF 参数；读不到就直连。 */
@@ -682,9 +802,24 @@ final class JcefView extends JPanel {
         if (base == null || base.isBlank()) {
             base = System.getProperty("user.home") + File.separator + ".dsh-client";
         }
-        File dir = new File(base, "DshClient" + File.separator + "cef-bundle");
-        dir.mkdirs();
-        return dir;
+        // 按 CEF 版本分目录：换内核时不用删旧 bundle（旧 dll 常被占着删不掉，
+        // jcefmaven 删不干净就会在 mkdirs 上失败），旧版本留着也方便回滚。
+        return new File(new File(base, "DshClient"), "cef-" + cefTag());
+    }
+
+    /** 当前 jcef-api 的 CEF 版本标签（如 "152.0.6"）；读不到就用 unknown。 */
+    private static String cefTag() {
+        try {
+            String tag = me.friwi.jcefmaven.CefBuildInfo.fromClasspath().getReleaseTag();
+            java.util.regex.Matcher m = java.util.regex.Pattern
+                    .compile("cef-(\\d+\\.\\d+\\.\\d+)").matcher(tag == null ? "" : tag);
+            if (m.find()) {
+                return m.group(1);
+            }
+        } catch (Throwable ignore) {
+            // 读不到 build_meta.json 也要能启动
+        }
+        return "unknown";
     }
 
     /** 关窗时释放浏览器（CefApp 留给进程退出回收）。 */
