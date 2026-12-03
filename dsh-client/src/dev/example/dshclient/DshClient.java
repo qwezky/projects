@@ -46,7 +46,7 @@ public final class DshClient {
     static final String DEFAULT_TOKEN = "PUT-YOUR-TOKEN-HERE";
     /** 网页隧道（web 模式）的地址 */
     /** 版本号 —— **由 build-jar.sh 按参数自动写入**（别手改，改了就两边不一致）。 */
-    static final String VERSION = "3.4.3";
+    static final String VERSION = "3.4.4";
 
     static final String DEFAULT_WEB_URL = "https://dsh.example.com/";
     /**
@@ -70,7 +70,9 @@ public final class DshClient {
      * 那是"写死的旧值"而不是用户的选择 —— 载入时迁移成 `auto`，否则升级后依旧会连旧地址。
      */
     static final String LEGACY_HOST = "2001:db8::2:5e87:9cff:fee3:6836";
-    static final String LEGACY_TOKEN = "xEsipm3f0RrCqgofUDjcFe7vuttpkbHx2hCloyVOcrQ";
+        /** 旧版内置过的默认 token（明文已从本仓库移除，只留哈希）。
+     *  老配置里如果还是这个值，就迁移成 auto —— 用哈希比对，仓库里不再放明文。 */
+    static final String LEGACY_TOKEN_SHA256 = "718aca34713460ac6fd11884b187ee55c56a024370ea9b5dc7031550a5bd0251";
     /** SSH over WebSocket 的地址（tunnel 模式） */
     static final String DEFAULT_TUNNEL_HOST = "ssh.example.com";
     static final String DEFAULT_TUNNEL_WS = "wss://ssh.example.com/";
@@ -85,7 +87,8 @@ public final class DshClient {
         /** 设置值：`auto`（默认，经隧道发现）或 IPv6/域名（用户指定就不去发现）。 */
         String host = AUTO;
         int port = 22;
-        String user = "tudi";
+        /** SSH 用户名：默认取本机用户名，可在设置里或 --user 改。 */
+        String user = System.getProperty("user.name", "user");
         String key = detectKeyPath();
         /** 本机监听端口（浏览器访问的那个） */
         int localPort = 3080;
@@ -1607,6 +1610,23 @@ public final class DshClient {
         return v.equals(legacy) ? fallback : v;
     }
 
+    /** 同 migrateRaw，但"旧默认值"只以 SHA-256 形式保留，仓库里不出现明文 token。 */
+    static String migrateToken(String stored, String fallback) {
+        if (stored == null || stored.trim().isEmpty()) return fallback;
+        String v = stored.trim();
+        try {
+            StringBuilder hex = new StringBuilder();
+            for (byte b : java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(v.getBytes(java.nio.charset.StandardCharsets.UTF_8))) {
+                hex.append(String.format("%02x", b));
+            }
+            if (hex.toString().equals(LEGACY_TOKEN_SHA256)) return fallback;
+        } catch (java.security.NoSuchAlgorithmException ignore) {
+            // 取不到摘要就按原样使用，不影响正常启动
+        }
+        return v;
+    }
+
     private static Config loadConfig() {
         Config c = new Config();
         Properties p = new Properties();
@@ -1631,7 +1651,7 @@ public final class DshClient {
         c.key = p.getProperty("key", c.key);
         c.localPort = parseInt(p.getProperty("localPort"), c.localPort);
         c.remotePort = parseInt(p.getProperty("remotePort"), c.remotePort);
-        c.token = migrateRaw(p.getProperty("token"), LEGACY_TOKEN, c.token);
+        c.token = migrateToken(p.getProperty("token"), c.token);
         c.route = p.getProperty("route", c.route);
         c.webUrl = p.getProperty("webUrl", c.webUrl);
         c.tunnelHost = p.getProperty("tunnelHost", c.tunnelHost);
@@ -1760,7 +1780,7 @@ public final class DshClient {
 
                 其它：
                   --port <SSH 端口>      默认 22
-                  --user <用户名>        默认 tudi
+                  --user <用户名>        默认本机用户名
                   --key <私钥路径>       默认 %s
                   --local-port <端口>    本机监听端口，默认 3080（填 0 = 只建 WB 那条转发，排错用）
 

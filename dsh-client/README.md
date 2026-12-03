@@ -24,8 +24,8 @@
 ## 构建
 
 ```bash
-bash build-jar.sh 3.4.3        # 需要 JDK 17+ 与 jsch jar（自动在 ~/.gradle 里找）
-bash package.sh 3.4.3          # 产出 DshClient-<ver>-clean.zip
+bash build-jar.sh 3.4.4        # 需要 JDK 17+ 与 jsch jar（自动在 ~/.gradle 里找）
+bash package.sh 3.4.4          # 产出 DshClient-<ver>-clean.zip
 ```
 
 Windows 端：解压后双击 `run-cef.bat`（用 javaw 后台启动，不留 cmd 窗口）。
@@ -45,7 +45,7 @@ src/dev/example/dshclient/
   ui/                   v2/v3 视觉（主题、页签条、按钮、弹层、设置面板）
 ```
 
-## 3.4.3：内嵌内核 CEF 132 → 152
+## 3.4.4：内嵌内核 CEF 132 → 152
 
 - `cef/` 里 7 个 jar 换成 **CEF 152.0.6**（`jcef-api` 与 `jcefmaven` 必须同版本成对）。
 - **传递依赖也要对齐**：`commons-compress 1.28.0` 要求 `commons-io 2.20.0` / `commons-lang3 3.18.0` /
